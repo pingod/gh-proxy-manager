@@ -18,6 +18,7 @@ use crate::accelerator;
 use crate::apply::{self, Settings};
 use crate::error::{Error, Result};
 use crate::exec::{self, SystemRunner};
+use crate::local_ip;
 use crate::logging::{self, Level, Logger};
 use crate::mirrors::{self, MirrorList, ResultStore};
 use crate::paths::Paths;
@@ -63,6 +64,8 @@ struct Ui {
     sw_git: adw::SwitchRow,
     sw_jsd: adw::SwitchRow,
     sw_failover: adw::SwitchRow,
+    sw_local: adw::SwitchRow,
+    local_busy: Cell<bool>,
     slow_row: adw::ActionRow,
     slow_kbps: Cell<u32>,
     slow_pending: Cell<u64>,
@@ -184,6 +187,25 @@ fn build_ui(app: &adw::Application, paths: Arc<Paths>, logger: Arc<Logger>) -> R
     channel_group.add(&sw_failover);
     channel_group.add(&slow_row);
 
+    // ---- 本地优选 IP ----
+    let local_group = adw::PreferencesGroup::new();
+    local_group.set_title("本地优选 IP");
+    local_group.set_description(Some(
+        "普通用户后台维护：多源 DoH 解析 GitHub 域名并测速，写 hosts 时用免密 sudo；每 5 分钟自动更新，关闭时整段还原",
+    ));
+    let local_now = local_ip::status(&paths);
+    let sw_local = adw::SwitchRow::builder()
+        .title("启用本地优选 IP")
+        .subtitle(local_subtitle(&local_now))
+        .active(local_now.running)
+        .build();
+    let local_refresh_btn = gtk::Button::with_label("立即刷新");
+    local_refresh_btn.add_css_class("flat");
+    local_refresh_btn.set_valign(gtk::Align::Center);
+    local_refresh_btn.set_tooltip_text(Some("通知后台进程立刻重新解析、测速"));
+    sw_local.add_suffix(&local_refresh_btn);
+    local_group.add(&sw_local);
+
     // ---- 生效地址 ----
     let prefix_group = adw::PreferencesGroup::new();
     prefix_group.set_title("生效地址");
@@ -292,6 +314,7 @@ fn build_ui(app: &adw::Application, paths: Arc<Paths>, logger: Arc<Logger>) -> R
 
     let page = adw::PreferencesPage::new();
     page.add(&channel_group);
+    page.add(&local_group);
     page.add(&prefix_group);
     page.add(&mirrors_group);
     page.add(&sources_group);
@@ -399,6 +422,8 @@ fn build_ui(app: &adw::Application, paths: Arc<Paths>, logger: Arc<Logger>) -> R
         sw_git,
         sw_jsd,
         sw_failover,
+        sw_local,
+        local_busy: Cell::new(false),
         slow_row,
         slow_kbps: Cell::new(slow_kbps_now),
         slow_pending: Cell::new(0),
@@ -437,6 +462,15 @@ fn build_ui(app: &adw::Application, paths: Arc<Paths>, logger: Arc<Logger>) -> R
     {
         let ui = ui.clone();
         slow_scale.connect_value_changed(move |scale| on_slow_changed(&ui, scale.value()));
+    }
+    {
+        let ui = ui.clone();
+        let row = ui.sw_local.clone();
+        row.connect_active_notify(move |sw| on_local_toggled(&ui, sw.is_active()));
+    }
+    {
+        let ui = ui.clone();
+        local_refresh_btn.connect_clicked(move |_| on_local_refresh(&ui));
     }
     {
         let ui = ui.clone();
@@ -1899,6 +1933,140 @@ fn ask_password(parent: &adw::ApplicationWindow) -> Option<String> {
     dialog.present(Some(parent));
     loop_.run();
     answer.borrow().clone()
+}
+
+// ---------------------------------------------------------------------------
+// 本地优选 IP
+// ---------------------------------------------------------------------------
+
+fn local_subtitle(status: &local_ip::Status) -> String {
+    if status.running {
+        format!(
+            "运行中 · {} 条记录 · 每 {} 秒自动维护（写 hosts 用 sudo -n）",
+            status.entries.len(),
+            local_ip::REFRESH_SECS
+        )
+    } else if status.entries.is_empty() {
+        "未启用（普通用户后台维护，写 hosts 需要免密 sudo）".to_string()
+    } else {
+        format!(
+            "未运行，但 hosts 里还有 {} 条记录；关闭一次即可清理",
+            status.entries.len()
+        )
+    }
+}
+
+fn refresh_local_row(ui: &Rc<Ui>) {
+    let status = local_ip::status(&ui.paths);
+    ui.local_busy.set(true);
+    ui.sw_local.set_active(status.running);
+    ui.sw_local.set_subtitle(&local_subtitle(&status));
+    ui.local_busy.set(false);
+}
+
+fn on_local_toggled(ui: &Rc<Ui>, want: bool) {
+    if ui.local_busy.get() {
+        return;
+    }
+    ui.local_busy.set(true);
+    ui.logger.log(format!(
+        "[本地] 用户请求{}本地优选 IP",
+        if want { "启动" } else { "停止" }
+    ));
+    toast(
+        ui,
+        if want {
+            "正在启动后台维护…"
+        } else {
+            "正在停止并还原 hosts…"
+        },
+    );
+    run_local_command(
+        ui.clone(),
+        vec![
+            "local".to_string(),
+            if want { "on" } else { "off" }.to_string(),
+        ],
+        Some(want),
+    );
+}
+
+fn on_local_refresh(ui: &Rc<Ui>) {
+    if ui.local_busy.get() {
+        return;
+    }
+    ui.local_busy.set(true);
+    ui.logger.log("[本地] 用户请求立即刷新优选结果");
+    run_local_command(
+        ui.clone(),
+        vec!["local".to_string(), "refresh".to_string()],
+        None,
+    );
+}
+
+/// 以当前用户身份运行 `local on|off|refresh`（不需要密码，写 hosts 由它自己 sudo -n）。
+fn run_local_command(ui: Rc<Ui>, args: Vec<String>, enable: Option<bool>) {
+    let exe = match std::env::current_exe() {
+        Ok(exe) => exe,
+        Err(err) => {
+            ui.logger.error(format!("[本地] 无法定位程序路径：{err}"));
+            refresh_local_row(&ui);
+            return;
+        }
+    };
+    let ui2 = ui.clone();
+    let (tx, rx) = async_channel::bounded(1);
+
+    std::thread::spawn(move || {
+        let result = std::process::Command::new(exe).args(&args).output();
+        let result = match result {
+            Ok(out) if out.status.success() => Ok(()),
+            Ok(out) => {
+                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                Err(Error::msg(if stderr.is_empty() {
+                    if stdout.is_empty() {
+                        "命令执行失败".to_string()
+                    } else {
+                        stdout
+                    }
+                } else {
+                    stderr
+                }))
+            }
+            Err(err) => Err(Error::io("gh-proxy-manager", err)),
+        };
+        let _ = tx.send_blocking(result);
+    });
+
+    glib::spawn_future_local(async move {
+        let result = rx
+            .recv()
+            .await
+            .unwrap_or_else(|_| Err(Error::msg("后台任务异常结束")));
+        match result {
+            Ok(()) => {
+                ui2.logger.log("[本地] 命令已完成");
+                toast(
+                    &ui2,
+                    match enable {
+                        Some(true) => "已启动后台维护，正在优选 IP",
+                        Some(false) => "已停止并还原 hosts",
+                        None => "已通知后台重新优选",
+                    },
+                );
+            }
+            Err(err) => {
+                ui2.logger.error(format!("[本地] 操作失败：{err}"));
+                show_error(&ui2.window, "本地优选 IP 操作失败", &err.to_string());
+            }
+        }
+        let ui3 = ui2.clone();
+        glib::timeout_add_local_once(Duration::from_millis(800), move || {
+            refresh_local_row(&ui3);
+            ui3.local_busy.set(false);
+        });
+    });
 }
 
 // ---------------------------------------------------------------------------

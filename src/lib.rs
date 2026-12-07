@@ -4,6 +4,7 @@
 //! - [`paths`] / [`state`]：磁盘布局与状态探测
 //! - [`mirrors`] / [`gitcfg`]：纯逻辑（规范化、列表、insteadOf 计划）
 //! - [`accelerator`]：GitHub 链接识别/规范化、云端节点测速与完整性校验
+//! - [`local_ip`]：多源 DoH 优选 GitHub 域名 IP 并维护 hosts（轻量版 ghx）
 //! - [`apply`] / [`exec`]：生成 root 脚本、提权执行、回读校验
 //! - [`probe`]：真实 release 文件测速
 //! - [`cli`] / [`gui`]：两个前端，共用以上全部逻辑
@@ -14,6 +15,7 @@ pub mod cli;
 pub mod error;
 pub mod exec;
 pub mod gitcfg;
+pub mod local_ip;
 pub mod logging;
 pub mod mirrors;
 pub mod paths;

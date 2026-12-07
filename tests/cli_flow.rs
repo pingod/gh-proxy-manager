@@ -234,6 +234,39 @@ fn reset_cleans_system_files() {
 }
 
 #[test]
+fn local_status_and_reset_clean_hosts_block() {
+    let sb = Sandbox::new();
+    std::fs::create_dir_all(sb.root().join("etc")).unwrap();
+    let hosts = sb.root().join("etc/hosts");
+    std::fs::write(
+        &hosts,
+        "# gh-proxy-manager local-ip begin\n10.20.30.40 github.com\n# gh-proxy-manager local-ip end\n127.0.0.1 localhost\n",
+    )
+    .unwrap();
+
+    let status = sb.ok(&["local", "status"]);
+    assert!(status.contains("github.com"));
+    assert!(status.contains("10.20.30.40"));
+
+    sb.ok(&["local", "off"]);
+    assert_eq!(
+        std::fs::read_to_string(&hosts).unwrap(),
+        "127.0.0.1 localhost\n"
+    );
+
+    std::fs::write(
+        &hosts,
+        "# gh-proxy-manager local-ip begin\n10.20.30.40 github.com\n# gh-proxy-manager local-ip end\n127.0.0.1 localhost\n",
+    )
+    .unwrap();
+    sb.ok(&["reset", "--yes"]);
+    assert_eq!(
+        std::fs::read_to_string(&hosts).unwrap(),
+        "127.0.0.1 localhost\n"
+    );
+}
+
+#[test]
 fn legacy_files_are_reused() {
     let sb = Sandbox::new();
     std::fs::create_dir_all(sb.root().join("etc/gh-proxy")).unwrap();

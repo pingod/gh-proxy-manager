@@ -1,5 +1,29 @@
 # 更新日志
 
+## 3.3.0（2026-12-07）
+
+**本地优选 IP（融合 ghx）**
+
+- 新增第三条加速路径：不再经过加速站，而是为 GitHub 域名挑选当前最快的
+  直连地址并写进 `/etc/hosts`
+- 多源加密 DNS：doh.pub、阿里 DNS、Cloudflare、Google 的 DoH 结果汇总去重，
+  再以系统解析兜底；某个来源失败后冷却 10 分钟，不再反复等超时
+- 对每个候选地址真实建立 443 连接，按 TCP 时延排序，每个域名取前 3 个
+- hosts 写入独立的受管块并放在文件最前面，不改动、不注释任何用户原有行；
+  停止时整段删除，`reset` 也会清理残留
+- 后台维护进程以**当前用户**身份运行，每 300 秒重新解析、测速；只有写 hosts 时
+  才调用 `sudo -n gh-proxy-manager local write-hosts`，不需要 root 守护进程
+- 写 hosts 的隐藏入口只接受内置域名清单和公网 IPv4，防止被用来改任意域名
+- 免密 sudo 不可用时 `local on` 直接报错，可改用 `sudo gh-proxy-manager local once`
+  一次性写入，或只给 `local write-hosts` 配 NOPASSWD
+- 某个域名本轮全部连不上时保留上一轮结果；停止时整段删除受管块，`reset` 也会清理
+- 命令行：`local on|once|refresh|off|status`；图形界面新增「本地优选 IP」开关与
+  「立即刷新」按钮，状态与记录数直接显示
+
+只吸收 ghx 的“优选 IP + hosts”部分，不做本地 CA、TLS 接管或系统代理；
+不需要安装证书，也不解密流量。思路与域名清单来自 ghx（MIT，© 臻世好），
+见 [NOTICE](NOTICE)。
+
 ## 3.2.0（2026-11-26）
 
 **龟速换站阈值可调**

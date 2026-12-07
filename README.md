@@ -7,7 +7,7 @@
 <a id="中文"></a>
 ## 中文
 
-用 **Rust + GTK4** 完全重写的 GitHub 下载加速管理器（v3.2.0）。
+用 **Rust + GTK4** 完全重写的 GitHub 下载加速管理器（v3.3.0）。
 
 旧版是一个 700 行的 Bash + yad/zenity 脚本；新版把“状态探测 / 配置生成 / 提权执行 /
 测速”拆成可单元测试的库，CLI 与原生 GTK4 界面共用同一套逻辑。
@@ -48,6 +48,10 @@
   命令行对应 `slow <KB/s>`；阈值写在 `~/.config/gh-proxy-manager/slow-speed`，
   `curl-gh` 每次调用都重新读取，下一次下载立即按新阈值判断
 - **可选 jsDelivr**：`raw.githubusercontent.com` 走 CDN，失败自动回退加速站
+- **本地优选 IP**：融合 ghx 的轻量方案——多源加密 DNS 解析 GitHub 域名、
+  真实 TCP 测速，把最快的地址写进 `/etc/hosts` 的受管块；普通用户后台进程
+  每 5 分钟自动维护，只在写 hosts 时用 `sudo -n`；关闭时整段还原；
+  不需要证书，也不接管系统代理
 - **开关零残留**：关闭即恢复直连；`reset` 一条命令清理运行时文件
 - **原生界面**：GTK4 + libadwaita，单窗口完成所有操作；内置「调试日志」页，
   实时流式显示（文件写入即推送，不再轮询），自动跟随最新：向上滚动暂停、回到底部恢复；
@@ -69,7 +73,7 @@
 git clone https://github.com/pingod/gh-proxy-manager.git
 cd gh-proxy-manager
 makepkg -f
-sudo pacman -U gh-proxy-manager-3.2.0-1-x86_64.pkg.tar.zst
+sudo pacman -U gh-proxy-manager-3.3.0-1-x86_64.pkg.tar.zst
 ```
 
 依赖（运行）：`gtk4` `libadwaita` `curl` `git`；构建：`cargo` `rust`。
@@ -124,6 +128,11 @@ gh-proxy-manager resolve <url>          # 查看链接会被怎样改写（不�
 gh-proxy-manager region                 # 检测出口地区（别名 where）
 gh-proxy-manager get <url> [-o 文件]    # 按当前配置下载（额外参数原样传给 curl）
 gh-proxy-manager log [-n 50] [--level debug|info|warn|error]  # 调试日志
+gh-proxy-manager local on            # 本地优选 IP：启动后台维护（需免密 sudo）
+gh-proxy-manager local refresh       # 立即重新优选
+sudo gh-proxy-manager local once     # 一次性写入（不想常驻时用）
+gh-proxy-manager local status        # 查看运行状态与优选结果
+gh-proxy-manager local off           # 停止并还原 hosts
 gh-proxy-manager reset [--yes] [--purge]# 卸载清理
 ```
 
@@ -142,8 +151,42 @@ gh-proxy-manager get https://github.com/xxx/yyy/releases/download/v1/file.tar.gz
 | git clone | 全局 `url.<前缀>https://github.com/.insteadOf = https://github.com/` |
 | raw + jsDelivr | `/etc/gh-proxy/jsdelivr` 存在时优先 `cdn.jsdelivr.net/gh/user/repo@branch/path`，失败回退加速站 |
 | 自动换站开关 | `/etc/gh-proxy/nofailover` 存在 = 关闭（默认开启） |
+| 本地优选 IP | 普通用户后台进程多源 DoH 解析 + 443 测速，每个域名取最快 3 个；hosts 由免密 `sudo -n` 写入受管块，每 5 分钟刷新；关闭即整段删除 |
 
 所有 root 操作合并成一个脚本、一次提权；执行完回读磁盘校验，失败会明确报错而不是静默成功。
+
+### 本地优选 IP（融合自 ghx）
+
+除了走加速站，还可以让 GitHub 域名直连当前最快的 IP：
+
+- 同时向 doh.pub、阿里 DNS、Cloudflare、Google 的加密 DNS 查询 A 记录，
+  再用系统解析兜底，候选地址去重
+- 对每个候选地址真实建一次 443 连接，按 TCP 时延排序，每个域名取前 3 个
+- 写进 `/etc/hosts` 的受管块并放在文件最前面，优先于原有记录；其它行原样不动
+- 后台维护：维护进程以当前用户身份运行，每 300 秒重新解析、测速；只在写 hosts 时
+  调用 `sudo -n gh-proxy-manager local write-hosts`，不需要 root 常驻
+- 写 hosts 的入口只接受上面内置域名清单和公网 IPv4，其余行一律忽略
+- 某个域名暂时全部连不上时保留上一轮结果；停止时整段删除受管块，`reset` 也会清理残留
+
+这部分只吸收 ghx 的“优选 IP + hosts”思路，不做本地 CA、TLS 接管或系统代理，
+因此不需要安装证书，也不会解密任何流量。hosts 归 root 所有，所以唯一需要特权的
+操作是写入；维护进程本身是普通用户。若 `sudo -n true` 失败（需要密码），
+`local on` 会直接拒绝并提示，此时可以：
+
+- 用 `sudo gh-proxy-manager local once` 一次性写入，或
+- 只给这个窄入口配置 NOPASSWD（仍然只能改受管的 GitHub 域名块）：
+  `你的用户名 ALL=(root) NOPASSWD: /usr/bin/gh-proxy-manager local write-hosts`
+
+```bash
+gh-proxy-manager local on           # 启动后台维护（普通用户）
+gh-proxy-manager local refresh      # 立即重新优选
+sudo gh-proxy-manager local once    # 一次性写入，不常驻
+gh-proxy-manager local status
+gh-proxy-manager local off          # 停止并还原
+```
+
+图形界面「本地优选 IP」开关启动/停止这个普通用户进程，「立即刷新」按钮让它马上重新优选；
+状态与记录数直接显示。来源与许可见 [NOTICE](NOTICE)（ghx，MIT，© 臻世好）。
 
 ### 从 GitHub Accelerator 用户脚本迁移的能力
 
@@ -187,7 +230,7 @@ gh-proxy-manager get https://github.com/xxx/yyy/releases/download/v1/file.tar.gz
 ### 开发
 
 ```bash
-cargo test          # 59 个单元测试 + 20 个端到端测试
+cargo test          # 70 个单元测试 + 24 个端到端测试
 cargo clippy --all-targets -- -D warnings
 cargo fmt --check
 ```
@@ -216,6 +259,7 @@ src/
 ├── apply.rs      生成 root 脚本 → 提权 → 同步 git → 回读校验
 ├── exec.rs       sudo / pkexec / 沙箱执行
 ├── probe.rs      curl 实测速度
+├── local_ip.rs   多源 DoH 优选 IP 与 hosts 受管块
 ├── cli.rs        clap 命令行
 ├── gui/          GTK4 + libadwaita 界面
 assets/           curl-gh.sh、DLAGENT 配置、桌面文件、图标（编译期内嵌）
@@ -229,6 +273,7 @@ tests/cli_flow.rs 真实二进制的端到端测试
 - 所有拼进 shell 的路径/地址都经过单引号转义（见 `shell::quote` 的测试）
 - 写入后回读校验，失败会明确提示并把细节记进 `debug.log`（3.x 起为带类目标签的可读中文记录）
 - 工具本身不保存任何凭据；加速地址只用于拼接 GitHub URL
+- 本地优选 IP 只写自己标记的 hosts 块，不删除、不注释任何用户原有行；停止时整段移除
 
 ### 卸载
 
@@ -242,13 +287,14 @@ gh-proxy-manager reset --yes [--purge]   # --purge 连同 ~/.config/gh-proxy-man
 ### 许可证
 
 MIT。界面与实现为本项目重写；原始 Bash 版本同样以 MIT 发布，版权归 Donghui。
+本地优选 IP 的思路与域名清单来自 ghx（MIT，© 臻世好），许可见 [NOTICE](NOTICE)。
 
 ---
 
 <a id="english"></a>
 ## English
 
-A complete **Rust + GTK4** rewrite (v3.2.0) of the GitHub download acceleration
+A complete **Rust + GTK4** rewrite (v3.3.0) of the GitHub download acceleration
 manager for Arch Linux. The old version was a 700-line Bash + yad script; this
 rewrite splits state detection, config generation, privilege escalation and
 speed testing into a testable library shared by the CLI and a native GTK4 UI.
@@ -298,6 +344,11 @@ installation without migration.
   filterable from a dropdown (`log --level` for the CLI); 2.x symbolic records
   are archived to `debug.log.legacy` on first start; one escalation per apply
 - Full CLI; every UI action has a subcommand
+- Local IP optimization (idea from ghx): a per-user daemon resolves via several
+  DoH sources and probes TCP latency every 5 minutes, then writes the fastest
+  addresses to a managed `/etc/hosts` block using passwordless `sudo -n`.
+  It never runs as root itself; `local once` remains as a one-shot fallback.
+  No local CA, no TLS interception, no system proxy
 - Root script as a 0600 temp file, password via stdin, write-then-verify
 
 ### Screenshot
@@ -310,7 +361,7 @@ installation without migration.
 git clone https://github.com/pingod/gh-proxy-manager.git
 cd gh-proxy-manager
 makepkg -f
-sudo pacman -U gh-proxy-manager-3.2.0-1-*.pkg.tar.zst
+sudo pacman -U gh-proxy-manager-3.3.0-1-*.pkg.tar.zst
 ```
 
 From source:
@@ -341,6 +392,9 @@ gh-proxy-manager resolve <url>               # show the rewritten URL, no downlo
 gh-proxy-manager region                      # egress region (alias: where)
 gh-proxy-manager get <github-url> [curl args...]
 gh-proxy-manager reset [--yes] [--purge]
+gh-proxy-manager local on|off|refresh # per-user local IP daemon (writes hosts via sudo -n)
+sudo gh-proxy-manager local once      # one-shot write, no daemon
+gh-proxy-manager local status         # daemon state and hosts entries
 ```
 
 ### How it works
@@ -352,6 +406,7 @@ gh-proxy-manager reset [--yes] [--purge]
 | git clone | global `url.<prefix>https://github.com/.insteadOf` rule |
 | raw + jsDelivr | rewrites to `cdn.jsdelivr.net/gh/user/repo@branch/path`, falls back on failure |
 | failover switch | `/etc/gh-proxy/nofailover` marker disables it |
+| local IP | a per-user daemon resolves via several DoH sources and probes TCP latency every 5 min; the fastest 3 IPs per domain go into a managed `/etc/hosts` block via passwordless sudo -n; disable removes the block |
 
 All root work is one script and one escalation, followed by a read-back
 verification so silent failures are impossible.

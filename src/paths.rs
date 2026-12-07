@@ -16,6 +16,8 @@
 //! ~/.config/gh-proxy-manager/results 测速结果缓存
 //! ~/.config/gh-proxy-manager/nodes.json 云端节点测速缓存
 //! ~/.config/gh-proxy-manager/debug.log
+//! ~/.config/gh-proxy-manager/local-ip.pid 本地优选 IP 维护进程
+//! /etc/hosts                      本地优选 IP 写入的受管块
 //! ```
 //!
 //! `GHPM_SYSROOT` 可以把整个 `/etc`、`/usr/local` 前缀搬到别的目录，
@@ -66,6 +68,10 @@ pub struct Paths {
     pub results_file: PathBuf,
     pub nodes_file: PathBuf,
     pub log_file: PathBuf,
+    /// 系统 hosts（本地优选 IP 写入受管块）。
+    pub hosts_file: PathBuf,
+    /// 本地优选 IP 维护进程的 pid 文件。
+    pub local_pid_file: PathBuf,
     /// 测速目标 URL。
     pub test_url: String,
 }
@@ -120,6 +126,8 @@ impl Paths {
             results_file: user_dir.join("results"),
             nodes_file: user_dir.join("nodes.json"),
             log_file: user_dir.join("debug.log"),
+            hosts_file: sysroot.join("etc/hosts"),
+            local_pid_file: user_dir.join("local-ip.pid"),
             etc_dir,
             makepkg_conf_dir,
             bin_dir,

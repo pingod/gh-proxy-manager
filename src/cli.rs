@@ -10,6 +10,7 @@ use crate::apply::{self, Settings};
 use crate::error::{Error, Result};
 use crate::exec::{Runner, SystemRunner};
 use crate::gitcfg;
+use crate::local_ip;
 use crate::logging::{self, Logger};
 use crate::mirrors::{self, MirrorList, ResultStore};
 use crate::paths::{DEFAULT_PREFIX, Paths};
@@ -116,6 +117,11 @@ pub enum Cmd {
         #[arg(long, value_enum, default_value_t = LevelArg::Info)]
         level: LevelArg,
     },
+    /// 本地优选 IP：解析 GitHub 域名、测速并维护 hosts（需要 root）
+    Local {
+        #[command(subcommand)]
+        action: LocalCmd,
+    },
     /// 删除所有运行时文件（卸载后清理用）
     Reset {
         /// 不询问确认
@@ -151,6 +157,27 @@ impl From<LevelArg> for logging::Level {
 pub enum Toggle {
     On,
     Off,
+}
+
+/// `local` 的子命令。
+#[derive(Debug, Subcommand)]
+pub enum LocalCmd {
+    /// 启动后台维护（普通用户；写 hosts 时用免密 sudo）
+    On,
+    /// 一次性解析、测速并写入 hosts（需要 root）
+    Once,
+    /// 通知后台进程立即重新优选
+    Refresh,
+    /// 停止后台维护并删除 hosts 记录
+    Off,
+    /// 查看运行状态与当前 hosts 记录
+    Status,
+    /// 前台运行维护循环（由 `on` 自动在后台启动）
+    #[command(hide = true)]
+    Run,
+    /// 从 stdin 写入 hosts（供免密 sudo 调用）
+    #[command(hide = true)]
+    WriteHosts,
 }
 
 impl Toggle {
@@ -217,6 +244,7 @@ pub fn run(cli: Cli) -> Result<i32> {
         Cmd::Region => run_region(),
         Cmd::Get { url, curl_args } => run_get(&ctx, &url, &curl_args),
         Cmd::Log { lines, level } => run_log(&ctx, lines, level.into()),
+        Cmd::Local { action } => run_local(&ctx, action),
         Cmd::Reset { yes, purge } => run_reset(&ctx, yes, purge),
     }
 }
@@ -303,6 +331,15 @@ fn print_status(ctx: &Ctx) -> Result<()> {
         "龟速换站阈值:     {} KB/s（持续 {} 秒）",
         prefs::load_slow_kbps(&ctx.paths.slow_file),
         prefs::SLOW_TIME_SECS
+    );
+    let local = local_ip::status(&ctx.paths);
+    println!(
+        "本地优选 IP:      {}{}",
+        on_off(local.running),
+        local
+            .pid
+            .map(|pid| format!("（pid {pid}，{} 条 hosts 记录）", local.entries.len()))
+            .unwrap_or_default()
     );
     if let Some(cache) = NodeCache::load(&ctx.paths.nodes_file) {
         if let Some(best) = cache.best() {
@@ -711,20 +748,124 @@ fn run_log(ctx: &Ctx, lines: Option<usize>, level: logging::Level) -> Result<i32
     Ok(0)
 }
 
+fn run_local(ctx: &Ctx, action: LocalCmd) -> Result<i32> {
+    match action {
+        LocalCmd::On => {
+            let pid = local_ip::spawn_daemon(&ctx.paths)?;
+            ctx.logger
+                .log(format!("[本地] 已启动后台维护进程 pid {pid}"));
+            println!(
+                "本地优选 IP 已在后台启动（pid {pid}，普通用户运行，写 hosts 时用 sudo -n）。\n\
+                 查看状态: gh-proxy-manager local status\n\
+                 立即刷新: gh-proxy-manager local refresh\n\
+                 停止并还原: gh-proxy-manager local off"
+            );
+            Ok(0)
+        }
+        LocalCmd::Once => {
+            local_ip::require_root(&ctx.paths)?;
+            eprintln!(
+                "正在解析并测速 {} 个 GitHub 域名（多源 DoH + 443 时延）…",
+                local_ip::DOMAINS.len()
+            );
+            let (domains, records) = local_ip::apply_once(&ctx.paths, &ctx.logger)?;
+            println!(
+                "已写入 hosts：{domains} 个域名，{records} 条记录。\n\
+                 这是一次性写入，不会自动更新；IP 变化后重新运行本命令即可。"
+            );
+            Ok(0)
+        }
+        LocalCmd::Refresh => {
+            if local_ip::request_refresh(&ctx.paths) {
+                println!("已通知后台进程立即重新优选");
+                Ok(0)
+            } else {
+                println!("本地优选 IP 未在运行；先用 gh-proxy-manager local on 启动");
+                Ok(1)
+            }
+        }
+        LocalCmd::Off => {
+            let changed = local_ip::stop(&ctx.paths)?;
+            ctx.logger.log("[本地] 已停止后台维护并删除 hosts 记录");
+            println!(
+                "{}",
+                if changed {
+                    "已停止本地优选 IP，hosts 记录已还原"
+                } else {
+                    "本地优选 IP 未在运行，hosts 无残留"
+                }
+            );
+            Ok(0)
+        }
+        LocalCmd::Status => {
+            let status = local_ip::status(&ctx.paths);
+            match status.pid {
+                Some(pid) => println!(
+                    "本地优选 IP: 运行中（pid {pid}，每 {} 秒自动维护）",
+                    local_ip::REFRESH_SECS
+                ),
+                None => println!("本地优选 IP: 未运行"),
+            }
+            if status.entries.is_empty() {
+                println!("hosts: 无受管记录");
+            } else {
+                println!("hosts: {} 条记录", status.entries.len());
+                let mut last = "";
+                for (ip, domain) in &status.entries {
+                    if domain != last {
+                        println!("  {domain}");
+                        last = domain;
+                    }
+                    println!("    {ip}");
+                }
+            }
+            println!("立即刷新: gh-proxy-manager local refresh");
+            Ok(0)
+        }
+        LocalCmd::Run => {
+            let logger = Logger::new(ctx.paths.log_file.clone());
+            local_ip::run_daemon(&ctx.paths, &logger)?;
+            Ok(0)
+        }
+        LocalCmd::WriteHosts => {
+            let (domains, records) = local_ip::write_stdin(&ctx.paths)?;
+            eprintln!("hosts 已更新：{domains} 个域名，{records} 条记录");
+            Ok(0)
+        }
+    }
+}
+
 fn run_reset(ctx: &Ctx, yes: bool, purge: bool) -> Result<i32> {
     if !yes {
         confirm("将删除 /etc/gh-proxy、makepkg 覆盖配置、curl-gh 和 git 加速规则。继续？")?;
     }
 
     let q = |p: &Path| shell::quote(&p.display().to_string());
+    // 先让本地优选 IP 自己按 pid 校验并还原；二进制不可用时再靠下面的 sed 兜底。
+    let stop_local = std::env::current_exe()
+        .map(|exe| {
+            format!(
+                "{} local off >/dev/null 2>&1 || true\n",
+                shell::quote(&exe.display().to_string())
+            )
+        })
+        .unwrap_or_default();
     let script = format!(
-        "#!/usr/bin/env bash\nset -eu\nrm -f {} {} {} {} {}\nrmdir {} 2>/dev/null || true\n",
+        "#!/usr/bin/env bash\nset -eu\n\
+         {stop_local}\
+         sed -i '/^{begin}$/,/^{end}$/d' {hosts} 2>/dev/null || true\n\
+         rm -f {} {} {} {} {}\n\
+         rmdir {} 2>/dev/null || true\n",
         q(&ctx.paths.prefix_file),
         q(&ctx.paths.jsdelivr_marker),
         q(&ctx.paths.nofailover_marker),
         q(&ctx.paths.curl_gh),
         q(&ctx.paths.dlagent_conf),
         q(&ctx.paths.etc_dir),
+        hosts = q(&ctx.paths.hosts_file),
+        begin = local_ip::BEGIN_MARK,
+        end = local_ip::END_MARK,
+        stop_local = stop_local,
     );
     let runner = SystemRunner::new(ctx.paths.sandboxed(), std::io::stdin().is_terminal());
     runner.run_root(&script)?;
